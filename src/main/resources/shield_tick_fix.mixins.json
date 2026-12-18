@@ -1,0 +1,7 @@
+{
+  "required": true,
+  "package": "shieldtickfix.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "client": ["ShieldTickFixMixin"],
+  "injectors": { "defaultRequire": 1 }
+}
