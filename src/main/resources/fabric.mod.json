@@ -8,7 +8,7 @@
   "environment": "client",
   "mixins": ["shield_tick_fix.mixins.json"],
   "entrypoints": {
-    "client": ["ShieldTickFixAccessor"],
+    "client": ["shieldtickfix.ShieldTickFix"]
   },
   "depends": {
     "fabricloader": ">=0.19.0",
