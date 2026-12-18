@@ -6,6 +6,7 @@
   "description": "Fixes false tick timing when shielding.",
   "authors": [],
   "environment": "client",
+  "mixins": ["shield_tick_fix.mixins.json"],
   "entrypoints": {
     "client": ["shieldtickfix.ShieldTickFix"]
   },
