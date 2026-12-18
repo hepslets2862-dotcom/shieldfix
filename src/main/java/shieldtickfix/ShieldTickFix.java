@@ -4,7 +4,6 @@ import java.util.List;
 
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
-import net.fabricmc.fabric.api.client.event.player.ClientPreAttackCallback;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.registries.Registries;
@@ -22,83 +21,86 @@ import net.minecraft.world.phys.HitResult;
 
 public class ShieldTickFix implements ClientModInitializer {
 
-    private static final double MIN_FALL = 1.0;      // slam from 1+ blocks
-    private static final double REACH = 4.5;         // search radius for a target
+    private static final double MIN_FALL = 1.0;
+    private static final double REACH = 4.5;
 
-    private static boolean armed = false;            // an attack click happened, act next tick
-    private static boolean clickedWithAxe = false;   // the click itself was made with an axe
-    private static int clickTick = 0;
-    private static int tickCounter = 0;
+    private static boolean prevDown = false;
+    private static boolean clickThisTick = false;
+    private static boolean axeBefore = false;
+    private static boolean armed = false;
+    private static boolean clickedWithAxe = false;
     private static LivingEntity lastTarget = null;
-    private static boolean busy = false;
 
     @Override
     public void onInitializeClient() {
-        // Fires on every attack click, also when nothing is hit.
-        ClientPreAttackCallback.EVENT.register((client, player, clickCount) -> {
-            if (busy || player == null) return false;
-            clickedWithAxe = player.getMainHandItem().is(ItemTags.AXES);
-            lastTarget = null;
-            HitResult hr = client.hitResult;
-            if (hr instanceof EntityHitResult ehr && ehr.getEntity() instanceof LivingEntity le) {
-                lastTarget = le;
+        ClientTickEvents.START_CLIENT_TICK.register(client -> {
+            if (client.player == null) {
+                prevDown = false;
+                armed = false;
+                clickThisTick = false;
+                return;
             }
-            armed = true;
-            clickTick = tickCounter;
-            return false; // never cancel the click
+
+            // 1) act on a click made in the previous tick
+            if (armed) {
+                armed = false;
+                handle(client);
+            }
+
+            // 2) detect a new attack click this tick
+            boolean down = client.options.keyAttack.isDown();
+            if (down && !prevDown) {
+                clickThisTick = true;
+                axeBefore = client.player.getMainHandItem().is(ItemTags.AXES);
+                lastTarget = null;
+                HitResult hr = client.hitResult;
+                if (hr instanceof EntityHitResult ehr && ehr.getEntity() instanceof LivingEntity le) {
+                    lastTarget = le;
+                }
+            }
+            prevDown = down;
         });
 
-        // Start of the next tick: before the player's own input is processed.
-        ClientTickEvents.START_CLIENT_TICK.register(client -> {
-            tickCounter++;
-            if (!armed || tickCounter <= clickTick) return;
-            armed = false;
-            handle(client);
+        ClientTickEvents.END_CLIENT_TICK.register(client -> {
+            if (!clickThisTick) return;
+            clickThisTick = false;
+            if (client.player == null) return;
+            boolean axeAfter = client.player.getMainHandItem().is(ItemTags.AXES);
+            clickedWithAxe = axeBefore || axeAfter;
+            armed = true;
         });
     }
 
     private static void handle(Minecraft mc) {
         LocalPlayer player = mc.player;
         if (player == null || mc.gameMode == null || mc.level == null) return;
-
-        // Axe hit, or the user's attribute swap left an axe in hand (spear -> axe -> mace).
-        boolean axeNow = player.getMainHandItem().is(ItemTags.AXES);
-        if (!clickedWithAxe && !axeNow) return;
+        if (!clickedWithAxe) return;
 
         double fall = player.fallDistance;
         if (fall < MIN_FALL) return;
 
         Entity target = resolveTarget(mc, player);
-
         int slot = bestMaceSlot(player, fall, target instanceof LivingEntity le ? le : null);
         if (slot < 0) return;
 
-        busy = true;
-        try {
-            if (player.getInventory().getSelectedSlot() != slot) {
-                player.getInventory().setSelectedSlot(slot);
-            }
-            if (target != null) {
-                mc.gameMode.attack(player, target);
-            }
-            player.swing(InteractionHand.MAIN_HAND);
-        } finally {
-            busy = false;
+        if (player.getInventory().getSelectedSlot() != slot) {
+            player.getInventory().setSelectedSlot(slot);
         }
+        if (target != null) {
+            mc.gameMode.attack(player, target);
+        }
+        player.swing(InteractionHand.MAIN_HAND);
     }
 
     private static Entity resolveTarget(Minecraft mc, LocalPlayer player) {
-        // 1) whatever the crosshair is on right now
         HitResult hr = mc.hitResult;
         if (hr instanceof EntityHitResult ehr && ehr.getEntity() instanceof LivingEntity le
                 && le != player && le.isAlive()) {
             return le;
         }
-        // 2) the entity the axe click hit
         if (lastTarget != null && lastTarget.isAlive() && lastTarget.distanceTo(player) <= REACH) {
             return lastTarget;
         }
-        // 3) closest living entity nearby
         List<LivingEntity> list = player.level().getEntitiesOfClass(
                 LivingEntity.class,
                 player.getBoundingBox().inflate(REACH),
