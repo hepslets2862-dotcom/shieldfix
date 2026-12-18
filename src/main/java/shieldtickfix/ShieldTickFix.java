@@ -200,7 +200,7 @@ public class ShieldTickFix implements ClientModInitializer {
     }
 
     private static void say(LocalPlayer p, String msg) {
-        p.displayClientMessage(Component.literal(msg), true);
+        Minecraft.getInstance().gui.hud.setOverlayMessage(Component.literal(msg), false);
         System.out.println("[ShieldTickFix] " + msg);
     }
 
