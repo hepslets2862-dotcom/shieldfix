@@ -2,6 +2,6 @@
   "required": true,
   "package": "shieldtickfix.mixin",
   "compatibilityLevel": "JAVA_21",
-  "client": ["ShieldTickFixAccessor"],
+  "client": ["ShieldTickFixAccessor", "ShieldTickFixMinecraftAccessor"],
   "injectors": { "defaultRequire": 1 }
 }
