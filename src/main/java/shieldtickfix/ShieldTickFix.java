@@ -13,10 +13,14 @@ import net.minecraft.tags.ItemTags;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import shieldtickfix.mixin.ShieldTickFixAccessor;
+import shieldtickfix.mixin.ShieldTickFixMinecraftAccessor;
 
 public class ShieldTickFix implements ClientModInitializer {
 
     private static final double MIN_FALL = 1.0;
+    private static final double SLAM_FALL = 1.6;  // the server needs > 1.5
+    private static final int EXTRA_WAIT = 1;      // ticks between the swap and the auto mace hit (0, 1, 2)
+    private static final int MAX_HOLD = 3;
     private static final int MAX_CLICKS = 6;
 
     // auto = click added by the mod to complete a slam
@@ -24,6 +28,8 @@ public class ShieldTickFix implements ClientModInitializer {
 
     private static final ArrayDeque<Step> queue = new ArrayDeque<>();
     private static int endSwap = -1;
+    private static int autoWait = 0;
+    private static int autoHold = 0;
 
     @Override
     public void onInitializeClient() {
@@ -61,26 +67,37 @@ public class ShieldTickFix implements ClientModInitializer {
                 for (int i = 0; i < 9; i++) setCount(client.options.keyHotbarSlots[i], 0);
             }
 
+            // the mod's own mace hit: wait the extra tick(s), stop if landed, wait for enough fall
+            Step head = queue.peek();
+            if (head != null && head.auto()) {
+                if (autoWait > 0) { autoWait--; return; }
+                if (p.onGround()) { queue.poll(); return; }
+                if (p.fallDistance < SLAM_FALL && autoHold++ < MAX_HOLD) return;
+            }
+
             Step s = queue.poll();
             if (s != null) {
-                // an auto click is skipped if the player already landed
                 boolean doClick = s.click() && !(s.auto() && p.fallDistance < MIN_FALL);
                 if (doClick) {
                     setCount(atk, 1);
                     // vanilla ignores clicks for 10 ticks after a miss
-                    ((shieldtickfix.mixin.ShieldTickFixMinecraftAccessor) (Object) client)
-                            .shieldtickfix$setMissTime(0);
+                    ((ShieldTickFixMinecraftAccessor) (Object) client).shieldtickfix$setMissTime(0);
                 }
                 endSwap = s.swapAfter();
 
-                // forgiveness: axe hit + swap to mace and no mace click queued -> slam for the user
+                // axe hit + swap to mace and no mace click queued -> slam for the user
                 if (doClick && !s.auto() && s.swapAfter() >= 0 && queue.isEmpty()
                         && p.getMainHandItem().is(ItemTags.AXES)
                         && p.getInventory().getItem(s.swapAfter()).is(Items.MACE)) {
                     queue.add(new Step(true, -1, true));
+                    autoWait = EXTRA_WAIT;
+                    autoHold = 0;
                 }
                 System.out.println("[ShieldTickFix] step click=" + doClick + " swapAfter=" + s.swapAfter()
-                        + " auto=" + s.auto() + " left=" + queue.size());
+                        + " auto=" + s.auto() + " left=" + queue.size()
+                        + " fall=" + p.fallDistance + " ground=" + p.onGround()
+                        + " held=" + p.getMainHandItem().getItem()
+                        + " charge=" + p.getAttackStrengthScale(0.5F));
             }
         });
 
