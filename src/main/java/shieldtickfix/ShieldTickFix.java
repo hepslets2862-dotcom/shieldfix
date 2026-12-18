@@ -29,7 +29,7 @@ public class ShieldTickFix implements ClientModInitializer {
     public void onInitializeClient() {
         ClientTickEvents.START_CLIENT_TICK.register(client -> {
             LocalPlayer p = client.player;
-            if (p == null || client.screen != null) {
+            if (p == null) {
                 queue.clear();
                 endSwap = -1;
                 return;
