@@ -8,10 +8,15 @@ import java.util.List;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.minecraft.client.KeyMapping;
+import net.minecraft.client.Minecraft;
 import net.minecraft.client.player.LocalPlayer;
+import net.minecraft.network.chat.Component;
 import net.minecraft.tags.ItemTags;
+import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+import net.minecraft.world.phys.EntityHitResult;
+import net.minecraft.world.phys.HitResult;
 import shieldtickfix.mixin.ShieldTickFixAccessor;
 import shieldtickfix.mixin.ShieldTickFixMinecraftAccessor;
 
@@ -19,26 +24,56 @@ public class ShieldTickFix implements ClientModInitializer {
 
     private static final double MIN_FALL = 1.0;
     private static final double SLAM_FALL = 1.6;  // the server needs > 1.5
-    private static final int EXTRA_WAIT = 1;      // ticks between the swap and the auto mace hit (0, 1, 2)
+    private static final int EXTRA_WAIT = 1;      // ticks between the swap and the auto mace hit
     private static final int MAX_HOLD = 3;
     private static final int MAX_CLICKS = 6;
 
-    // auto = click added by the mod to complete a slam
     private record Step(boolean click, int swapAfter, boolean auto) {}
+
+    private static class Eval {
+        int startTick;
+        double dyBefore;
+        String held;
+        boolean heldMace;
+        String hit;
+        boolean shieldUp;
+        double fall;
+        boolean ground;
+        int gap;
+        boolean auto;
+    }
 
     private static final ArrayDeque<Step> queue = new ArrayDeque<>();
     private static int endSwap = -1;
     private static int autoWait = 0;
     private static int autoHold = 0;
 
+    private static int tickNo = 0;
+    private static int lastAxeTick = -1000;
+    private static Eval eval = null;
+
     @Override
     public void onInitializeClient() {
         ClientTickEvents.START_CLIENT_TICK.register(client -> {
+            tickNo++;
             LocalPlayer p = client.player;
             if (p == null) {
                 queue.clear();
                 endSwap = -1;
+                eval = null;
                 return;
+            }
+
+            // did the last mace hit turn into a slam? (a slam bounces the player up)
+            if (eval != null) {
+                double dy = p.getDeltaMovement().y;
+                if (eval.dyBefore < -0.4 && dy > -0.15) {
+                    report(p, true, eval);
+                    eval = null;
+                } else if (tickNo - eval.startTick >= 4) {
+                    report(p, false, eval);
+                    eval = null;
+                }
             }
 
             KeyMapping atk = client.options.keyAttack;
@@ -52,9 +87,6 @@ public class ShieldTickFix implements ClientModInitializer {
             if (!fresh && queue.isEmpty()) return;
 
             if (fresh) {
-                System.out.println("[ShieldTickFix] input clicks=" + n + " slots=" + slots
-                        + " fall=" + p.fallDistance);
-                // the user clicked himself: drop the mod's own pending click
                 queue.removeIf(Step::auto);
                 slots.sort(Comparator.comparingInt(s -> rank(p.getInventory().getItem(s))));
                 for (int i = 0; i < n; i++) {
@@ -67,38 +99,74 @@ public class ShieldTickFix implements ClientModInitializer {
                 for (int i = 0; i < 9; i++) setCount(client.options.keyHotbarSlots[i], 0);
             }
 
-            // the mod's own mace hit: wait the extra tick(s), stop if landed, wait for enough fall
             Step head = queue.peek();
             if (head != null && head.auto()) {
                 if (autoWait > 0) { autoWait--; return; }
-                if (p.onGround()) { queue.poll(); return; }
+                if (p.onGround()) {
+                    queue.poll();
+                    say(p, "[ВИНА ТВОЯ] автоудар пропущен: ты уже приземлился (бей топором раньше)");
+                    return;
+                }
                 if (p.fallDistance < SLAM_FALL && autoHold++ < MAX_HOLD) return;
             }
 
             Step s = queue.poll();
-            if (s != null) {
-                boolean doClick = s.click() && !(s.auto() && p.fallDistance < MIN_FALL);
-                if (doClick) {
-                    setCount(atk, 1);
-                    // vanilla ignores clicks for 10 ticks after a miss
-                    ((ShieldTickFixMinecraftAccessor) (Object) client).shieldtickfix$setMissTime(0);
-                }
-                endSwap = s.swapAfter();
+            if (s == null) return;
 
-                // axe hit + swap to mace and no mace click queued -> slam for the user
-                if (doClick && !s.auto() && s.swapAfter() >= 0 && queue.isEmpty()
-                        && p.getMainHandItem().is(ItemTags.AXES)
-                        && p.getInventory().getItem(s.swapAfter()).is(Items.MACE)) {
-                    queue.add(new Step(true, -1, true));
-                    autoWait = EXTRA_WAIT;
-                    autoHold = 0;
-                }
-                System.out.println("[ShieldTickFix] step click=" + doClick + " swapAfter=" + s.swapAfter()
-                        + " auto=" + s.auto() + " left=" + queue.size()
-                        + " fall=" + p.fallDistance + " ground=" + p.onGround()
-                        + " held=" + p.getMainHandItem().getItem()
-                        + " charge=" + p.getAttackStrengthScale(0.5F));
+            boolean doClick = s.click() && !(s.auto() && p.fallDistance < MIN_FALL);
+            if (s.auto() && !doClick) {
+                say(p, "[ВИНА ТВОЯ] автоудар пропущен: падение слишком маленькое (" + fmt(p.fallDistance) + ")");
             }
+
+            // look at what the click will hit
+            HitResult hr = client.hitResult;
+            String hitType = hr == null ? "MISS" : hr.getType().name();
+            boolean shieldUp = hr instanceof EntityHitResult ehr
+                    && ehr.getEntity() instanceof LivingEntity le && le.isBlocking();
+            ItemStack heldStack = p.getMainHandItem();
+
+            if (doClick) {
+                setCount(atk, 1);
+                ((ShieldTickFixMinecraftAccessor) (Object) client).shieldtickfix$setMissTime(0);
+
+                if (heldStack.is(ItemTags.AXES)) {
+                    lastAxeTick = tickNo;
+                    System.out.println("[ShieldTickFix] ТОПОР hit=" + hitType + " shieldUp=" + shieldUp
+                            + " fall=" + fmt(p.fallDistance));
+                }
+                if (s.auto() || heldStack.is(Items.MACE)) {
+                    Eval e = new Eval();
+                    e.startTick = tickNo;
+                    e.dyBefore = p.getDeltaMovement().y;
+                    e.held = heldStack.getItem().toString();
+                    e.heldMace = heldStack.is(Items.MACE);
+                    e.hit = hitType;
+                    e.shieldUp = shieldUp;
+                    e.fall = p.fallDistance;
+                    e.ground = p.onGround();
+                    e.gap = tickNo - lastAxeTick;
+                    e.auto = s.auto();
+                    if (!e.heldMace) {
+                        report(p, false, e);   // no point waiting
+                        eval = null;
+                    } else {
+                        eval = e;
+                    }
+                }
+            }
+            endSwap = s.swapAfter();
+
+            if (doClick && !s.auto() && s.swapAfter() >= 0 && queue.isEmpty()
+                    && heldStack.is(ItemTags.AXES)
+                    && p.getInventory().getItem(s.swapAfter()).is(Items.MACE)) {
+                queue.add(new Step(true, -1, true));
+                autoWait = EXTRA_WAIT;
+                autoHold = 0;
+            }
+            System.out.println("[ShieldTickFix] step click=" + doClick + " swapAfter=" + s.swapAfter()
+                    + " auto=" + s.auto() + " left=" + queue.size() + " held=" + heldStack.getItem()
+                    + " fall=" + fmt(p.fallDistance) + " ground=" + p.onGround()
+                    + " hit=" + hitType + " charge=" + fmt(p.getAttackStrengthScale(0.5F)));
         });
 
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
@@ -107,6 +175,37 @@ public class ShieldTickFix implements ClientModInitializer {
             }
             endSwap = -1;
         });
+    }
+
+    private static void report(LocalPlayer p, boolean ok, Eval e) {
+        String v;
+        if (ok) {
+            v = "[OK] слем прошёл (топор -> булава: " + e.gap + " тик.)";
+        } else if (!e.heldMace) {
+            v = "[ВИНА МОДА] в руке был " + e.held + ", а не булава: свап не успел";
+        } else if (e.ground || e.fall < 1.5) {
+            v = "[ВИНА ТВОЯ] мало падения или уже на земле (fall=" + fmt(e.fall) + ")";
+        } else if (!e.hit.equals("ENTITY")) {
+            v = "[ВИНА ТВОЯ] прицел был не на враге (" + e.hit + ")";
+        } else if (e.shieldUp) {
+            v = "[ВИНА ТВОЯ/ТОПОРА] щит врага ещё был поднят: топор его не пробил";
+        } else {
+            v = "[НЕЯСНО] всё было ок, слем не подтвердился. Тиков после топора: " + e.gap
+                    + (e.gap <= 1 ? " -> попробуй EXTRA_WAIT +1" : " -> возможно пинг или кулдаун");
+        }
+        say(p, v);
+        System.out.println("[ShieldTickFix] ИТОГ " + v + " | held=" + e.held + " hit=" + e.hit
+                + " fall=" + fmt(e.fall) + " ground=" + e.ground + " shieldUp=" + e.shieldUp
+                + " gap=" + e.gap + " auto=" + e.auto);
+    }
+
+    private static void say(LocalPlayer p, String msg) {
+        p.displayClientMessage(Component.literal(msg), true);
+        System.out.println("[ShieldTickFix] " + msg);
+    }
+
+    private static String fmt(double d) {
+        return String.format("%.2f", d);
     }
 
     private static int rank(ItemStack s) {
