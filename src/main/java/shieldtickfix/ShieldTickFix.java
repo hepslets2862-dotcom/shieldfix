@@ -65,7 +65,12 @@ public class ShieldTickFix implements ClientModInitializer {
             if (s != null) {
                 // an auto click is skipped if the player already landed
                 boolean doClick = s.click() && !(s.auto() && p.fallDistance < MIN_FALL);
-                if (doClick) setCount(atk, 1);
+                if (doClick) {
+                    setCount(atk, 1);
+                    // vanilla ignores clicks for 10 ticks after a miss
+                    ((shieldtickfix.mixin.ShieldTickFixMinecraftAccessor) (Object) client)
+                            .shieldtickfix$setMissTime(0);
+                }
                 endSwap = s.swapAfter();
 
                 // forgiveness: axe hit + swap to mace and no mace click queued -> slam for the user
