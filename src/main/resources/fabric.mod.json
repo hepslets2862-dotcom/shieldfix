@@ -3,7 +3,7 @@
   "id": "shield_tick_fix",
   "version": "${version}",
   "name": "Shield Tick Fix",
-  "description": "After an axe hit, next tick swaps to the best mace and attacks, even into nothing.",
+  "description": "Fixes false tick timing when shielding.",
   "authors": [],
   "environment": "client",
   "entrypoints": {
