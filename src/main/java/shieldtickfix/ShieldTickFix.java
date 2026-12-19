@@ -35,6 +35,7 @@ public class ShieldTickFix implements ClientModInitializer {
     private static final boolean WAIT_FOR_SHIELD_BREAK = true; // false = mace hit exactly the tick after the axe
     private static final int COOLDOWN = 12;              // rest between stun slams
     private static final int GHOST_TICKS = 10;           // 0.5 s "ghost" of a vanished enemy
+    private static final boolean SWAP_BEFORE_CLICK = true; // swap first, then hit (hit lands with the new item)
 
     private static final Item[] AXES = {
             Items.NETHERITE_AXE, Items.DIAMOND_AXE, Items.IRON_AXE,
