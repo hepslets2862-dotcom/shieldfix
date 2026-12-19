@@ -144,7 +144,7 @@ public class ShieldTickFix implements ClientModInitializer {
                         && enemy.getTicksUsingItem() < SHIELD_ACTIVE_AGE;
                 if (young && tick - waitStart < SHIELD_MAX_WAIT) return;
 
-                click(client, atk, axeSlot);        // T0: hit + swap to axe
+                click(client, p, atk, axeSlot);        // T0: hit + swap to axe
                 t0Tick = tick;
                 deadline = tick + SECOND_CLICK_WINDOW;
                 state = State.WAIT2;
@@ -159,7 +159,7 @@ public class ShieldTickFix implements ClientModInitializer {
                 int m = (preMace >= 0 && p.getInventory().getItem(preMace).is(Items.MACE))
                         ? preMace : bestMaceSlot(p, lastEnemy);
                 if (m >= 0) {
-                    click(client, atk, m);          // T1: hit + swap to mace
+                    click(client, p, atk, m);          // T1: hit + swap to mace
                 } else {
                     setCount(atk, 1);               // no mace in the hotbar: pass the click through
                 }
