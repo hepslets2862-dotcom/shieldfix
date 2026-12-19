@@ -180,11 +180,17 @@ public class ShieldTickFix implements ClientModInitializer {
 
     // ---------------- helpers ----------------
 
-    private static void click(Minecraft client, KeyMapping atk, int swapAfter) {
+    private static void click(Minecraft client, LocalPlayer p, KeyMapping atk, int slot) {
         setCount(atk, 1);
         // vanilla ignores clicks for 10 ticks after a miss
         ((ShieldTickFixMinecraftAccessor) (Object) client).shieldtickfix$setMissTime(0);
-        endSwap = swapAfter;
+        if (slot >= 0) {
+            if (SWAP_BEFORE_CLICK) {
+                p.getInventory().setSelectedSlot(slot);
+            } else {
+                endSwap = slot;
+            }
+        }
     }
 
     private static void cancel(LocalPlayer p) {
