@@ -27,6 +27,7 @@ public class ShieldTickFix implements ClientModInitializer {
 
     // ---------------- settings ----------------
     private static final double MIN_FALL = 1.0;          // work only while falling 1+ blocks
+    private static final int LANDING_GRACE = 10;         // ticks after landing the combo still works
     private static final double RADIUS = 4.5;            // enemy must be this close
     private static final int PRE_SWAP_WINDOW = 3;        // ticks an early mace press is held back
     private static final int SHIELD_ACTIVE_AGE = 5;      // raised shield counts from this tick of use
@@ -34,8 +35,6 @@ public class ShieldTickFix implements ClientModInitializer {
     private static final int SECOND_CLICK_WINDOW = 5;    // ticks to give the 2nd click after the axe hit
     private static final int COOLDOWN = 12;              // rest after a finished stun slam
     private static final int GHOST_TICKS = 10;           // 0.5 s "ghost" of a vanished enemy
-    private static final boolean SWAP_BEFORE_CLICK = true; // swap first, then hit with the new item
-    private static final int LANDING_GRACE = 6;     // ticks after landing when the combo still works (0.3 s)
 
     private static final Item[] AXES = {
             Items.NETHERITE_AXE, Items.DIAMOND_AXE, Items.IRON_AXE,
@@ -47,7 +46,6 @@ public class ShieldTickFix implements ClientModInitializer {
     private static State state = State.IDLE;
     private static int tick = 0;
     private static int cooldownUntil = 0;
-    private static int endSwap = -1;
     private static int axeSlot = -1;
     private static int preMace = -1;
     private static int preMaceTick = -1000;
@@ -55,10 +53,11 @@ public class ShieldTickFix implements ClientModInitializer {
     private static int t0Tick = 0;
     private static int deadline = 0;
     private static int pendingClicks = 0;
+    private static int lastFallTick = -1000;
+    private static int pendingSwap = -1;   // slot to select right before the hit
     private static Vec3 ghost = null;
     private static int ghostTick = -1000;
     private static Player lastEnemy = null;
-    private static int lastFallTick = -1000;
 
     @Override
     public void onInitializeClient() {
@@ -66,9 +65,15 @@ public class ShieldTickFix implements ClientModInitializer {
             tick++;
             LocalPlayer p = client.player;
             ClientLevel lvl = client.level;
-            if (p == null || lvl == null) {
+            if (p == null || lvl == null || client.gameMode == null) {
                 reset();
                 return;
+            }
+
+            // a swap that was not used by a hit in the previous tick: apply it now
+            if (pendingSwap >= 0) {
+                p.getInventory().setSelectedSlot(pendingSwap);
+                pendingSwap = -1;
             }
 
             // nearest enemy player that holds a shield (no shield = the mod does nothing)
@@ -88,7 +93,7 @@ public class ShieldTickFix implements ClientModInitializer {
             if (p.fallDistance >= MIN_FALL) lastFallTick = tick;
             boolean falling = tick - lastFallTick <= LANDING_GRACE;
 
-            // 2nd click did not come in time (or you landed): reset, next click is a fresh "hit + axe"
+            // 2nd click did not come in time: reset, next click is a fresh "hit + axe"
             if (state == State.WAIT2 && tick > deadline) {
                 cancel(p);
             }
@@ -147,54 +152,48 @@ public class ShieldTickFix implements ClientModInitializer {
                         && enemy.getTicksUsingItem() < SHIELD_ACTIVE_AGE;
                 if (young && tick - waitStart < SHIELD_MAX_WAIT) return;
 
-                click(client, p, atk, axeSlot);     // T0: hit + axe
+                click(client, p, atk, axeSlot);     // T0: your click, axe in hand
                 t0Tick = tick;
                 deadline = tick + SECOND_CLICK_WINDOW;
                 state = State.WAIT2;
                 return;
             }
 
-            // T1: second click (too fast ones were held until now) -> hit + mace
+            // T1: second click (too fast ones were held until now) -> your click with the mace
             if (state == State.WAIT2 && tick > t0Tick && pendingClicks > 0) {
                 int m = (preMace >= 0 && p.getInventory().getItem(preMace).is(Items.MACE))
                         ? preMace : bestMaceSlot(p, lastEnemy);
-                if (m >= 0) {
-                    click(client, p, atk, m);
-                } else {
-                    setCount(atk, 1);               // no mace in the hotbar: pass the click through
-                }
+                click(client, p, atk, m);           // m < 0 = no mace: plain click, no swap
                 preMace = -1;
                 pendingClicks = 0;
                 state = State.IDLE;
                 cooldownUntil = tick + COOLDOWN;
             }
         });
+    }
 
-        ClientTickEvents.END_CLIENT_TICK.register(client -> {
-            if (endSwap >= 0 && client.player != null) {
-                client.player.getInventory().setSelectedSlot(endSwap);
-            }
-            endSwap = -1;
-        });
+    /** Called by the mixin at the very start of the game's own attack click. */
+    public static void beforeAttack() {
+        if (pendingSwap < 0) return;
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.player != null) {
+            mc.player.getInventory().setSelectedSlot(pendingSwap);
+        }
+        pendingSwap = -1;
     }
 
     // ---------------- helpers ----------------
 
+    /** Simulates your own LMB click. The swap is applied right before the game handles it. */
     private static void click(Minecraft client, LocalPlayer p, KeyMapping atk, int slot) {
-        // while a spear is charging (RMB held) vanilla swallows every LMB click: stop the use first
+        // a charging spear (RMB held) makes the game ignore LMB: release it first
         if (p.isUsingItem()) {
-            p.stopUsingItem();
+            client.gameMode.releaseUsingItem(p);
         }
-        setCount(atk, 1);
         // vanilla ignores clicks for 10 ticks after a miss
         ((ShieldTickFixMinecraftAccessor) (Object) client).shieldtickfix$setMissTime(0);
-        if (slot >= 0) {
-            if (SWAP_BEFORE_CLICK) {
-                p.getInventory().setSelectedSlot(slot);
-            } else {
-                endSwap = slot;
-            }
-        }
+        pendingSwap = slot;
+        setCount(atk, 1);
     }
 
     private static void cancel(LocalPlayer p) {
@@ -208,9 +207,9 @@ public class ShieldTickFix implements ClientModInitializer {
 
     private static void reset() {
         state = State.IDLE;
-        endSwap = -1;
         preMace = -1;
         pendingClicks = 0;
+        pendingSwap = -1;
         ghost = null;
     }
 
