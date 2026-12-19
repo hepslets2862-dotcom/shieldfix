@@ -35,6 +35,8 @@ public class ShieldTickFix implements ClientModInitializer {
     private static final int SECOND_CLICK_WINDOW = 5;    // ticks to give the 2nd click after the axe hit
     private static final int COOLDOWN = 12;              // rest after a finished stun slam
     private static final int GHOST_TICKS = 10;           // 0.5 s "ghost" of a vanished enemy
+    private static final double MACE_REACH = 3.0;    // mace reach
+    private static final int MACE_WAIT_TICKS = 5;    // max wait until the enemy is within mace reach
 
     private static final Item[] AXES = {
             Items.NETHERITE_AXE, Items.DIAMOND_AXE, Items.IRON_AXE,
@@ -58,6 +60,7 @@ public class ShieldTickFix implements ClientModInitializer {
     private static Vec3 ghost = null;
     private static int ghostTick = -1000;
     private static Player lastEnemy = null;
+    private static int t1Wait = -1;
 
     @Override
     public void onInitializeClient() {
@@ -94,7 +97,7 @@ public class ShieldTickFix implements ClientModInitializer {
             boolean falling = tick - lastFallTick <= LANDING_GRACE;
 
             // 2nd click did not come in time: reset, next click is a fresh "hit + axe"
-            if (state == State.WAIT2 && tick > deadline) {
+            if (state == State.WAIT2 && tick > deadline && pendingClicks == 0) {
                 cancel(p);
             }
 
@@ -161,11 +164,16 @@ public class ShieldTickFix implements ClientModInitializer {
 
             // T1: second click (too fast ones were held until now) -> your click with the mace
             if (state == State.WAIT2 && tick > t0Tick && pendingClicks > 0) {
+                if (t1Wait < 0) t1Wait = tick;
+                // mace reach is shorter than the axe/spear reach: wait until the enemy is within reach
+                if (!p.onGround() && tick - t1Wait < MACE_WAIT_TICKS && outOfMaceReach(p, lastEnemy)) return;
+
                 int m = (preMace >= 0 && p.getInventory().getItem(preMace).is(Items.MACE))
                         ? preMace : bestMaceSlot(p, lastEnemy);
                 click(client, p, atk, m);           // m < 0 = no mace: plain click, no swap
                 preMace = -1;
                 pendingClicks = 0;
+                t1Wait = -1;
                 state = State.IDLE;
                 cooldownUntil = tick + COOLDOWN;
             }
@@ -196,9 +204,15 @@ public class ShieldTickFix implements ClientModInitializer {
         setCount(atk, 1);
     }
 
+    private static boolean outOfMaceReach(LocalPlayer p, Player e) {
+        if (e == null || !e.isAlive()) return false;
+        return e.getBoundingBox().distanceToSqr(p.getEyePosition()) > MACE_REACH * MACE_REACH;
+    }
+
     private static void cancel(LocalPlayer p) {
         state = State.IDLE;
         pendingClicks = 0;
+        t1Wait = -1;
         if (preMace >= 0 && p.getInventory().getItem(preMace).is(Items.MACE)) {
             p.getInventory().setSelectedSlot(preMace);
         }
@@ -210,6 +224,7 @@ public class ShieldTickFix implements ClientModInitializer {
         preMace = -1;
         pendingClicks = 0;
         pendingSwap = -1;
+        t1Wait = -1;
         ghost = null;
     }
 
