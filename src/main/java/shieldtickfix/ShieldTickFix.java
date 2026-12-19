@@ -181,6 +181,10 @@ public class ShieldTickFix implements ClientModInitializer {
     // ---------------- helpers ----------------
 
     private static void click(Minecraft client, LocalPlayer p, KeyMapping atk, int slot) {
+        // while a spear is charging (RMB held) vanilla swallows every LMB click: stop the use first
+        if (p.isUsingItem()) {
+            p.stopUsingItem();
+        }
         setCount(atk, 1);
         // vanilla ignores clicks for 10 ticks after a miss
         ((ShieldTickFixMinecraftAccessor) (Object) client).shieldtickfix$setMissTime(0);
