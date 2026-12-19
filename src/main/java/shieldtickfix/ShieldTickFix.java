@@ -35,6 +35,7 @@ public class ShieldTickFix implements ClientModInitializer {
     private static final int COOLDOWN = 12;              // rest after a finished stun slam
     private static final int GHOST_TICKS = 10;           // 0.5 s "ghost" of a vanished enemy
     private static final boolean SWAP_BEFORE_CLICK = true; // swap first, then hit with the new item
+    private static final int LANDING_GRACE = 6;     // ticks after landing when the combo still works (0.3 s)
 
     private static final Item[] AXES = {
             Items.NETHERITE_AXE, Items.DIAMOND_AXE, Items.IRON_AXE,
@@ -57,6 +58,7 @@ public class ShieldTickFix implements ClientModInitializer {
     private static Vec3 ghost = null;
     private static int ghostTick = -1000;
     private static Player lastEnemy = null;
+    private static int lastFallTick = -1000;
 
     @Override
     public void onInitializeClient() {
@@ -83,10 +85,11 @@ public class ShieldTickFix implements ClientModInitializer {
             KeyMapping atk = client.options.keyAttack;
             int n = getCount(atk);
             List<Integer> pressed = pressedSlots(client);
-            boolean falling = p.fallDistance >= MIN_FALL;
+            if (p.fallDistance >= MIN_FALL) lastFallTick = tick;
+            boolean falling = tick - lastFallTick <= LANDING_GRACE;
 
             // 2nd click did not come in time (or you landed): reset, next click is a fresh "hit + axe"
-            if (state == State.WAIT2 && (p.onGround() || tick > deadline)) {
+            if (state == State.WAIT2 && tick > deadline) {
                 cancel(p);
             }
 
