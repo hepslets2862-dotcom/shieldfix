@@ -1,172 +1,185 @@
 package shieldtickfix;
 
-import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.List;
 
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.player.LocalPlayer;
+import net.minecraft.core.registries.Registries;
 import net.minecraft.network.chat.Component;
 import net.minecraft.tags.ItemTags;
 import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.ai.attributes.Attributes;
+import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
-import net.minecraft.world.phys.EntityHitResult;
-import net.minecraft.world.phys.HitResult;
+import net.minecraft.world.item.enchantment.EnchantmentHelper;
+import net.minecraft.world.item.enchantment.Enchantments;
+import net.minecraft.world.phys.Vec3;
 import shieldtickfix.mixin.ShieldTickFixAccessor;
 import shieldtickfix.mixin.ShieldTickFixMinecraftAccessor;
 
 public class ShieldTickFix implements ClientModInitializer {
 
-    private static final double MIN_FALL = 1.0;
-    private static final double SLAM_FALL = 1.6;  // the server needs > 1.5
-    private static final int EXTRA_WAIT = 1;      // ticks between the swap and the auto mace hit
-    private static final int MAX_HOLD = 3;
-    private static final int MAX_CLICKS = 6;
+    // ---------------- settings ----------------
+    private static final double MIN_FALL = 1.0;        // start only while falling 1+ blocks
+    private static final double RADIUS = 4.5;          // enemy must be this close
+    private static final int PRE_SWAP_WINDOW = 3;      // ticks a too-early mace swap is held back
+    private static final int SHIELD_MIN_AGE = 3;       // hit axe only when enemy shield is raised 3+ ticks
+    private static final int SHIELD_MAX_WAIT = 5;      // never wait longer than this
+    private static final int COOLDOWN = 20;            // ticks of rest after a combo
+    private static final int GHOST_TICKS = 10;         // 0.5 s "ghost" of a vanished enemy
+    private static final boolean FOLLOWUP_HIT = false; // true = one extra mace hit in the tick after T1
 
-    private record Step(boolean click, int swapAfter, boolean auto) {}
+    private static final Item[] AXES = {
+            Items.NETHERITE_AXE, Items.DIAMOND_AXE, Items.IRON_AXE,
+            Items.STONE_AXE, Items.GOLDEN_AXE, Items.WOODEN_AXE
+    };
 
-    private static class Eval {
-        int startTick;
-        double dyBefore;
-        String held;
-        boolean heldMace;
-        String hit;
-        boolean shieldUp;
-        double fall;
-        boolean ground;
-        int gap;
-        boolean auto;
-    }
+    private enum State { IDLE, SHIELD_WAIT, T1, FOLLOWUP }
 
-    private static final ArrayDeque<Step> queue = new ArrayDeque<>();
+    private static State state = State.IDLE;
+    private static int tick = 0;
+    private static int cooldownUntil = 0;
     private static int endSwap = -1;
-    private static int autoWait = 0;
-    private static int autoHold = 0;
+    private static int axeSlot = -1;
+    private static int preMace = -1;
+    private static int preMaceTick = -1000;
+    private static int waitStart = 0;
+    private static int t0Tick = 0;
+    private static Vec3 ghost = null;
+    private static int ghostTick = -1000;
+    private static Player lastEnemy = null;
 
-    private static int tickNo = 0;
-    private static int lastAxeTick = -1000;
-    private static Eval eval = null;
+    // verdict
+    private static boolean evalOn = false;
+    private static int evalStart = 0;
+    private static double evalDy = 0;
+    private static double evalFall = 0;
+    private static boolean evalGround = false;
 
     @Override
     public void onInitializeClient() {
         ClientTickEvents.START_CLIENT_TICK.register(client -> {
-            tickNo++;
+            tick++;
             LocalPlayer p = client.player;
-            if (p == null) {
-                queue.clear();
-                endSwap = -1;
-                eval = null;
+            ClientLevel lvl = client.level;
+            if (p == null || lvl == null) {
+                reset();
                 return;
             }
 
-            // did the last mace hit turn into a slam? (a slam bounces the player up)
-            if (eval != null) {
-                double dy = p.getDeltaMovement().y;
-                if (eval.dyBefore < -0.4 && dy > -0.15) {
-                    report(p, true, eval);
-                    eval = null;
-                } else if (tickNo - eval.startTick >= 4) {
-                    report(p, false, eval);
-                    eval = null;
-                }
+            checkEval(p);
+
+            Player enemy = nearestEnemy(p, lvl);
+            if (enemy != null) {
+                ghost = enemy.position();
+                ghostTick = tick;
+                lastEnemy = enemy;
             }
+            boolean enemyNear = enemy != null
+                    || (ghost != null && tick - ghostTick <= GHOST_TICKS
+                        && ghost.distanceTo(p.position()) <= RADIUS);
 
             KeyMapping atk = client.options.keyAttack;
-            int n = Math.min(getCount(atk), MAX_CLICKS);
-            List<Integer> slots = new ArrayList<>();
-            for (int i = 0; i < 9; i++) {
-                if (getCount(client.options.keyHotbarSlots[i]) > 0) slots.add(i);
-            }
+            int n = getCount(atk);
+            List<Integer> pressed = pressedSlots(client);
+            boolean falling = p.fallDistance >= MIN_FALL;
 
-            boolean fresh = n >= 1 && p.fallDistance >= MIN_FALL && (n >= 2 || !slots.isEmpty());
-            if (!fresh && queue.isEmpty()) return;
+            if (state == State.IDLE) {
+                if (tick < cooldownUntil) return;
 
-            if (fresh) {
-                queue.removeIf(Step::auto);
-                slots.sort(Comparator.comparingInt(s -> rank(p.getInventory().getItem(s))));
-                for (int i = 0; i < n; i++) {
-                    queue.add(new Step(true, i < slots.size() ? slots.get(i) : -1, false));
-                }
-                for (int i = n; i < slots.size(); i++) {
-                    queue.add(new Step(false, slots.get(i), false));
-                }
-                setCount(atk, 0);
-                for (int i = 0; i < 9; i++) setCount(client.options.keyHotbarSlots[i], 0);
-            }
-
-            Step head = queue.peek();
-            if (head != null && head.auto()) {
-                if (autoWait > 0) { autoWait--; return; }
-                if (p.onGround()) {
-                    queue.poll();
-                    say(p, "[ВИНА ТВОЯ] автоудар пропущен: ты уже приземлился (бей топором раньше)");
-                    return;
-                }
-                if (p.fallDistance < SLAM_FALL && autoHold++ < MAX_HOLD) return;
-            }
-
-            Step s = queue.poll();
-            if (s == null) return;
-
-            boolean doClick = s.click() && !(s.auto() && p.fallDistance < MIN_FALL);
-            if (s.auto() && !doClick) {
-                say(p, "[ВИНА ТВОЯ] автоудар пропущен: падение слишком маленькое (" + fmt(p.fallDistance) + ")");
-            }
-
-            // look at what the click will hit
-            HitResult hr = client.hitResult;
-            String hitType = hr == null ? "MISS" : hr.getType().name();
-            boolean shieldUp = hr instanceof EntityHitResult ehr
-                    && ehr.getEntity() instanceof LivingEntity le && le.isBlocking();
-            ItemStack heldStack = p.getMainHandItem();
-
-            if (doClick) {
-                setCount(atk, 1);
-                ((ShieldTickFixMinecraftAccessor) (Object) client).shieldtickfix$setMissTime(0);
-
-                if (heldStack.is(ItemTags.AXES)) {
-                    lastAxeTick = tickNo;
-                    System.out.println("[ShieldTickFix] ТОПОР hit=" + hitType + " shieldUp=" + shieldUp
-                            + " fall=" + fmt(p.fallDistance));
-                }
-                if (s.auto() || heldStack.is(Items.MACE)) {
-                    Eval e = new Eval();
-                    e.startTick = tickNo;
-                    e.dyBefore = p.getDeltaMovement().y;
-                    e.held = heldStack.getItem().toString();
-                    e.heldMace = heldStack.is(Items.MACE);
-                    e.hit = hitType;
-                    e.shieldUp = shieldUp;
-                    e.fall = p.fallDistance;
-                    e.ground = p.onGround();
-                    e.gap = tickNo - lastAxeTick;
-                    e.auto = s.auto();
-                    if (!e.heldMace) {
-                        report(p, false, e);   // no point waiting
-                        eval = null;
-                    } else {
-                        eval = e;
+                // hold back an early swap to a mace while a combo is possible
+                if (falling && enemyNear) {
+                    for (int s : pressed) {
+                        if (p.getInventory().getItem(s).is(Items.MACE)) {
+                            preMace = s;
+                            preMaceTick = tick;
+                            setCount(client.options.keyHotbarSlots[s], 0);
+                        }
                     }
                 }
-            }
-            endSwap = s.swapAfter();
+                // no hit came: apply the held-back swap
+                if (preMace >= 0 && tick - preMaceTick > PRE_SWAP_WINDOW) {
+                    p.getInventory().setSelectedSlot(preMace);
+                    preMace = -1;
+                }
 
-            if (doClick && !s.auto() && s.swapAfter() >= 0 && queue.isEmpty()
-                    && heldStack.is(ItemTags.AXES)
-                    && p.getInventory().getItem(s.swapAfter()).is(Items.MACE)) {
-                queue.add(new Step(true, -1, true));
-                autoWait = EXTRA_WAIT;
-                autoHold = 0;
+                // the user started with a hit
+                if (n >= 1 && falling && enemyNear && !p.getMainHandItem().is(Items.MACE)) {
+                    int ax = -1;
+                    for (int s : pressed) {
+                        if (p.getInventory().getItem(s).is(ItemTags.AXES)) ax = s;
+                    }
+                    if (ax < 0) ax = bestAxeSlot(p);
+                    if (ax < 0) return; // no axe: do nothing
+                    axeSlot = ax;
+                    waitStart = tick;
+                    state = State.SHIELD_WAIT;
+                } else {
+                    return;
+                }
             }
-            System.out.println("[ShieldTickFix] step click=" + doClick + " swapAfter=" + s.swapAfter()
-                    + " auto=" + s.auto() + " left=" + queue.size() + " held=" + heldStack.getItem()
-                    + " fall=" + fmt(p.fallDistance) + " ground=" + p.onGround()
-                    + " hit=" + hitType + " charge=" + fmt(p.getAttackStrengthScale(0.5F)));
+
+            // from here the mod owns this tick's input
+            for (int s : pressed) {
+                if (p.getInventory().getItem(s).is(Items.MACE)) {
+                    preMace = s;
+                    preMaceTick = tick;
+                }
+            }
+            setCount(atk, 0);
+            for (int i = 0; i < 9; i++) setCount(client.options.keyHotbarSlots[i], 0);
+
+            if (state == State.SHIELD_WAIT) {
+                // enemy shield was raised just now: wait until it is surely active
+                if (enemy != null && enemy.isUsingItem() && enemy.getUseItem().is(Items.SHIELD)
+                        && enemy.getTicksUsingItem() < SHIELD_MIN_AGE
+                        && tick - waitStart < SHIELD_MAX_WAIT) {
+                    return;
+                }
+                click(client, atk, axeSlot);   // T0: hit + swap to axe
+                t0Tick = tick;
+                state = State.T1;
+                System.out.println("[ShieldTickFix] T0 hit+axe slot=" + axeSlot + " waited=" + (tick - waitStart)
+                        + " fall=" + fmt(p.fallDistance));
+                return;
+            }
+
+            if (state == State.T1) {
+                if (tick <= t0Tick) return;
+                int m = (preMace >= 0 && p.getInventory().getItem(preMace).is(Items.MACE))
+                        ? preMace : bestMaceSlot(p, lastEnemy);
+                preMace = -1;
+                if (m >= 0) {
+                    click(client, atk, m);     // T1: hit + swap to mace
+                    evalOn = true;
+                    evalStart = tick;
+                    evalDy = p.getDeltaMovement().y;
+                    evalFall = p.fallDistance;
+                    evalGround = p.onGround();
+                    System.out.println("[ShieldTickFix] T1 hit+mace slot=" + m + " fall=" + fmt(p.fallDistance)
+                            + " ground=" + p.onGround());
+                } else {
+                    say("[ШЕЛ] булавы в хотбаре нет");
+                }
+                if (m >= 0 && FOLLOWUP_HIT) {
+                    state = State.FOLLOWUP;
+                } else {
+                    finish();
+                }
+                return;
+            }
+
+            if (state == State.FOLLOWUP) {
+                click(client, atk, -1);
+                finish();
+            }
         });
 
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
@@ -177,41 +190,118 @@ public class ShieldTickFix implements ClientModInitializer {
         });
     }
 
-    private static void report(LocalPlayer p, boolean ok, Eval e) {
-        String v;
-        if (ok) {
-            v = "[OK] слем прошёл (топор -> булава: " + e.gap + " тик.)";
-        } else if (!e.heldMace) {
-            v = "[ВИНА МОДА] в руке был " + e.held + ", а не булава: свап не успел";
-        } else if (e.ground || e.fall < 1.5) {
-            v = "[ВИНА ТВОЯ] мало падения или уже на земле (fall=" + fmt(e.fall) + ")";
-        } else if (!e.hit.equals("ENTITY")) {
-            v = "[ВИНА ТВОЯ] прицел был не на враге (" + e.hit + ")";
-        } else if (e.shieldUp) {
-            v = "[ВИНА ТВОЯ/ТОПОРА] щит врага ещё был поднят: топор его не пробил";
-        } else {
-            v = "[НЕЯСНО] всё было ок, слем не подтвердился. Тиков после топора: " + e.gap
-                    + (e.gap <= 1 ? " -> попробуй EXTRA_WAIT +1" : " -> возможно пинг или кулдаун");
-        }
-        say(p, v);
-        System.out.println("[ShieldTickFix] ИТОГ " + v + " | held=" + e.held + " hit=" + e.hit
-                + " fall=" + fmt(e.fall) + " ground=" + e.ground + " shieldUp=" + e.shieldUp
-                + " gap=" + e.gap + " auto=" + e.auto);
+    // ---------------- helpers ----------------
+
+    private static void click(Minecraft client, KeyMapping atk, int swapAfter) {
+        setCount(atk, 1);
+        // vanilla ignores clicks for 10 ticks after a miss
+        ((ShieldTickFixMinecraftAccessor) (Object) client).shieldtickfix$setMissTime(0);
+        endSwap = swapAfter;
     }
 
-    private static void say(LocalPlayer p, String msg) {
+    private static void finish() {
+        state = State.IDLE;
+        cooldownUntil = tick + COOLDOWN;
+    }
+
+    private static void reset() {
+        state = State.IDLE;
+        endSwap = -1;
+        preMace = -1;
+        ghost = null;
+        evalOn = false;
+    }
+
+    private static void checkEval(LocalPlayer p) {
+        if (!evalOn) return;
+        double dy = p.getDeltaMovement().y;
+        if (tick > evalStart && evalDy < -0.4 && dy > -0.15) {
+            say("[OK] слем прошёл");
+            evalOn = false;
+        } else if (tick - evalStart >= 4) {
+            say("[НЕЯСНО] слем не подтвердился (fall=" + fmt(evalFall) + ", земля=" + evalGround + ")");
+            evalOn = false;
+        }
+    }
+
+    private static Player nearestEnemy(LocalPlayer p, ClientLevel lvl) {
+        Player best = null;
+        double bd = RADIUS;
+        for (Player o : lvl.players()) {
+            if (o == p || !o.isAlive() || o.isSpectator()) continue;
+            double d = o.distanceTo(p);
+            if (d <= bd) {
+                bd = d;
+                best = o;
+            }
+        }
+        return best;
+    }
+
+    private static List<Integer> pressedSlots(Minecraft client) {
+        List<Integer> list = new ArrayList<>();
+        for (int i = 0; i < 9; i++) {
+            if (getCount(client.options.keyHotbarSlots[i]) > 0) list.add(i);
+        }
+        return list;
+    }
+
+    private static int bestAxeSlot(LocalPlayer p) {
+        for (Item it : AXES) {
+            for (int i = 0; i < 9; i++) {
+                if (p.getInventory().getItem(i).is(it)) return i;
+            }
+        }
+        for (int i = 0; i < 9; i++) {
+            if (p.getInventory().getItem(i).is(ItemTags.AXES)) return i;
+        }
+        return -1;
+    }
+
+    private static int bestMaceSlot(LocalPlayer p, LivingEntity target) {
+        double fall = p.fallDistance;
+        double armor = target != null ? target.getArmorValue() : 20.0;
+        double toughness = target != null ? target.getAttributeValue(Attributes.ARMOR_TOUGHNESS) : 8.0;
+
+        var enchants = p.level().registryAccess().lookupOrThrow(Registries.ENCHANTMENT);
+        var density = enchants.getOrThrow(Enchantments.DENSITY);
+        var breach = enchants.getOrThrow(Enchantments.BREACH);
+
+        int bestSlot = -1;
+        double bestDmg = -1;
+        for (int i = 0; i < 9; i++) {
+            ItemStack s = p.getInventory().getItem(i);
+            if (!s.is(Items.MACE)) continue;
+            int dLvl = EnchantmentHelper.getItemEnchantmentLevel(density, s);
+            int bLvl = EnchantmentHelper.getItemEnchantmentLevel(breach, s);
+            double dmg = estimate(fall, dLvl, bLvl, armor, toughness);
+            if (dmg > bestDmg) {
+                bestDmg = dmg;
+                bestSlot = i;
+            }
+        }
+        return bestSlot;
+    }
+
+    private static double estimate(double fall, int density, int breach, double armor, double toughness) {
+        double bonus;
+        if (fall <= 3.0) bonus = 4.0 * fall;
+        else if (fall <= 8.0) bonus = 12.0 + 2.0 * (fall - 3.0);
+        else bonus = 22.0 + (fall - 8.0);
+        double dmg = 6.0 + bonus + 0.5 * density * fall;
+
+        double effArmor = armor * Math.max(0.0, 1.0 - 0.15 * breach);
+        double x = Math.min(20.0, Math.max(effArmor / 5.0, effArmor - dmg / (2.0 + toughness / 4.0)));
+        return dmg * (1.0 - x / 25.0);
+    }
+
+    private static void say(String msg) {
         Minecraft.getInstance().gui.hud.setOverlayMessage(Component.literal(msg), false);
         System.out.println("[ShieldTickFix] " + msg);
     }
 
     private static String fmt(double d) {
         return String.format("%.2f", d);
-    }
-
-    private static int rank(ItemStack s) {
-        if (s.is(Items.MACE)) return 2;
-        if (s.is(ItemTags.AXES)) return 1;
-        return 0;
     }
 
     private static int getCount(KeyMapping k) {
