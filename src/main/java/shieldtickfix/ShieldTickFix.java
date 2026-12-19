@@ -32,7 +32,9 @@ public class ShieldTickFix implements ClientModInitializer {
     private static final int SHIELD_ACTIVE_AGE = 5;      // raised shield counts from this tick of use
     private static final int SHIELD_MAX_WAIT = 7;        // never hold your first click longer than this
     private static final int SECOND_CLICK_WINDOW = 4;    // 0.2 s for the 2nd click after the axe hit
-    private static final boolean WAIT_FOR_SHIELD_BREAK = true; // false = mace hit exactly the tick after the axe
+    private static final boolean WAIT_FOR_SHIELD_BREAK = false; // false = fixed gap between axe and mace
+    private static final int T1_EXTRA_DELAY = 0;                // extra ticks before the mace hit: 0, then 1, then 2
+    private static final boolean DEBUG = false;                 // true = write one line per slam to the log
     private static final int COOLDOWN = 12;              // rest between stun slams
     private static final int GHOST_TICKS = 10;           // 0.5 s "ghost" of a vanished enemy
     private static final boolean SWAP_BEFORE_CLICK = true; // swap first, then hit (hit lands with the new item)
@@ -146,12 +148,12 @@ public class ShieldTickFix implements ClientModInitializer {
 
                 click(client, p, atk, axeSlot);        // T0: hit + swap to axe
                 t0Tick = tick;
-                deadline = tick + SECOND_CLICK_WINDOW;
+                deadline = tick + SECOND_CLICK_WINDOW + T1_EXTRA_DELAY;
                 state = State.WAIT2;
                 return;
             }
 
-            if (state == State.WAIT2 && tick > t0Tick && pendingClicks > 0) {
+            if (state == State.WAIT2 && tick > t0Tick + T1_EXTRA_DELAY && pendingClicks > 0) {
                 boolean shieldDown = enemy == null || !enemy.isBlocking();
                 boolean ready = !WAIT_FOR_SHIELD_BREAK || shieldDown || tick >= deadline;
                 if (!ready) return;                 // second click is held until the shield is broken
@@ -160,6 +162,11 @@ public class ShieldTickFix implements ClientModInitializer {
                         ? preMace : bestMaceSlot(p, lastEnemy);
                 if (m >= 0) {
                     click(client, p, atk, m);          // T1: hit + swap to mace
+                    if (DEBUG) {
+                        System.out.println("[ShieldTickFix] gap=" + (tick - t0Tick) + " fall=" + p.fallDistance
+                                + " ground=" + p.onGround() + " held=" + p.getMainHandItem().getItem()
+                                + " charge=" + p.getAttackStrengthScale(0.5F));
+                    }
                 } else {
                     setCount(atk, 1);               // no mace in the hotbar: pass the click through
                 }
